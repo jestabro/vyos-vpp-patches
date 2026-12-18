@@ -1,0 +1,1883 @@
+From a5db848f251cb8fe7f17467fb805a95104d65cd7 Mon Sep 17 00:00:00 2001
+From: Ritika Chopra <r.chopra@vyos.io>
+Date: Wed, 9 Dec 2026 12:27:52 -0700
+Subject: [PATCH 1/7] T8406: Flowprobe IPFIX: export to an IPv6 collector
+
+The exporter API decoded the collector as IPv4 whatever the message
+carried, the CLI parsed only IPv4, and the table ID was looked up among
+IPv4 tables only. flowprobe built IPv4 headers unconditionally.
+
+Now:
+- API and CLI accept an IPv6 collector, reject an unknown address family
+  and resolve the table ID in the collector's family. A zero collector
+  still disables the exporter.
+- A create request is validated before a new exporter is allocated, so a
+  rejected one no longer leaves an exporter behind.
+- flowprobe sends IPv6 templates and data with a UDP checksum (RFC 8200),
+  routed in the collector's current table.
+- Buffered data started for the other collector family, or flushed while
+  the exporter is disabled, is dropped instead of sent.
+
+IPv4 export is unchanged on the wire. Other IPFIX exporter users (NAT
+logging, classify, iOAM) do not support an IPv6 collector.
+
+Inspired-by the code changes in PR #53 authored by Andrii Melnychenko
+---
+ src/plugins/flowprobe/flowprobe.c   |  68 ++++++++----
+ src/plugins/flowprobe/flowprobe.h   |   2 +
+ src/plugins/flowprobe/node.c        | 159 +++++++++++++++++++++-------
+ src/vnet/ipfix-export/flow_api.c    | 115 ++++++++++----------
+ src/vnet/ipfix-export/flow_report.c |  46 +++++---
+ 5 files changed, 257 insertions(+), 133 deletions(-)
+
+diff --git a/src/plugins/flowprobe/flowprobe.c b/src/plugins/flowprobe/flowprobe.c
+index ee0a8eb8a31..64611c1ba51 100644
+--- a/src/plugins/flowprobe/flowprobe.c
++++ b/src/plugins/flowprobe/flowprobe.c
+@@ -229,7 +229,8 @@ flowprobe_template_rewrite_inline (ipfix_exporter_t *exp, flow_report_t *fr,
+ 				   u16 collector_port,
+ 				   flowprobe_variant_t which)
+ {
+-  ip4_header_t *ip;
++  ip4_header_t *ip = 0;
++  ip6_header_t *ip6 = 0;
+   udp_header_t *udp;
+   ipfix_message_header_t *h;
+   ipfix_set_header_t *s;
+@@ -237,8 +238,10 @@ flowprobe_template_rewrite_inline (ipfix_exporter_t *exp, flow_report_t *fr,
+   ipfix_field_specifier_t *f;
+   ipfix_field_specifier_t *first_field;
+   u8 *rewrite = 0;
+-  ip4_ipfix_template_packet_t *tp;
+   u32 field_count = 0;
++  bool is_ip6 = ip_addr_version (&exp->ipfix_collector) == AF_IP6;
++  u32 packet_size = is_ip6 ? sizeof (ip6_ipfix_template_packet_t) :
++			     sizeof (ip4_ipfix_template_packet_t);
+   flow_report_stream_t *stream;
+   flowprobe_main_t *fm = &flowprobe_main;
+   flowprobe_record_t flags = fr->opaque.as_uword;
+@@ -272,27 +275,43 @@ flowprobe_template_rewrite_inline (ipfix_exporter_t *exp, flow_report_t *fr,
+     field_count += flowprobe_template_l4_field_count ();
+ 
+   /* allocate rewrite space */
+-  vec_validate_aligned
+-    (rewrite, sizeof (ip4_ipfix_template_packet_t)
+-     + field_count * sizeof (ipfix_field_specifier_t) - 1,
+-     CLIB_CACHE_LINE_BYTES);
+-
+-  tp = (ip4_ipfix_template_packet_t *) rewrite;
+-  ip = (ip4_header_t *) & tp->ip4;
+-  udp = (udp_header_t *) (ip + 1);
++  vec_validate_aligned (
++    rewrite, packet_size + field_count * sizeof (ipfix_field_specifier_t) - 1,
++    CLIB_CACHE_LINE_BYTES);
++
++  if (is_ip6)
++    {
++      ip6 = &((ip6_ipfix_template_packet_t *) rewrite)->ip6;
++      udp = (udp_header_t *) (ip6 + 1);
++
++      ip6->ip_version_traffic_class_and_flow_label =
++	clib_host_to_net_u32 (6 << 28);
++      ip6->hop_limit = 254;
++      ip6->protocol = IP_PROTOCOL_UDP;
++      ip6->src_address = exp->src_address.ip.ip6;
++      ip6->dst_address = exp->ipfix_collector.ip.ip6;
++      udp->length = clib_host_to_net_u16 (vec_len (rewrite) - sizeof (*ip6));
++    }
++  else
++    {
++      ip = &((ip4_ipfix_template_packet_t *) rewrite)->ip4;
++      udp = (udp_header_t *) (ip + 1);
++
++      ip->ip_version_and_header_length = 0x45;
++      ip->ttl = 254;
++      ip->protocol = IP_PROTOCOL_UDP;
++      ip->src_address.as_u32 = exp->src_address.ip.ip4.as_u32;
++      ip->dst_address.as_u32 = exp->ipfix_collector.ip.ip4.as_u32;
++      udp->length = clib_host_to_net_u16 (vec_len (rewrite) - sizeof (*ip));
++    }
++
+   h = (ipfix_message_header_t *) (udp + 1);
+   s = (ipfix_set_header_t *) (h + 1);
+   t = (ipfix_template_header_t *) (s + 1);
+   first_field = f = (ipfix_field_specifier_t *) (t + 1);
+ 
+-  ip->ip_version_and_header_length = 0x45;
+-  ip->ttl = 254;
+-  ip->protocol = IP_PROTOCOL_UDP;
+-  ip->src_address.as_u32 = exp->src_address.ip.ip4.as_u32;
+-  ip->dst_address.as_u32 = exp->ipfix_collector.ip.ip4.as_u32;
+   udp->src_port = clib_host_to_net_u16 (stream->src_port);
+   udp->dst_port = clib_host_to_net_u16 (collector_port);
+-  udp->length = clib_host_to_net_u16 (vec_len (rewrite) - sizeof (*ip));
+ 
+   /* FIXUP: message header export_time */
+   /* FIXUP: message header sequence_number */
+@@ -310,10 +329,6 @@ flowprobe_template_rewrite_inline (ipfix_exporter_t *exp, flow_report_t *fr,
+   if (collect_l4)
+     f = flowprobe_template_l4_fields (f);
+ 
+-  /* Back to the template packet... */
+-  ip = (ip4_header_t *) & tp->ip4;
+-  udp = (udp_header_t *) (ip + 1);
+-
+   ASSERT (f - first_field);
+   /* Field count in this template */
+   t->id_count = ipfix_id_count (fr->template_id, f - first_field);
+@@ -327,8 +342,16 @@ flowprobe_template_rewrite_inline (ipfix_exporter_t *exp, flow_report_t *fr,
+   /* message length in octets */
+   h->version_length = version_length ((u8 *) f - (u8 *) h);
+ 
+-  ip->length = clib_host_to_net_u16 ((u8 *) f - (u8 *) ip);
+-  ip->checksum = ip4_header_checksum (ip);
++  if (is_ip6)
++    {
++      /* The UDP checksum is filled in when the template is sent */
++      ip6->payload_length = clib_host_to_net_u16 ((u8 *) f - (u8 *) udp);
++    }
++  else
++    {
++      ip->length = clib_host_to_net_u16 ((u8 *) f - (u8 *) ip);
++      ip->checksum = ip4_header_checksum (ip);
++    }
+ 
+   return rewrite;
+ }
+@@ -1451,6 +1474,7 @@ flowprobe_init (vlib_main_t * vm)
+       vec_validate (fm->context[i].frames_per_worker, num_threads - 1);
+       vec_validate (fm->context[i].next_record_offset_per_worker,
+ 		    num_threads - 1);
++      vec_validate (fm->context[i].header_size_per_worker, num_threads - 1);
+     }
+ 
+   fm->active_timer = FLOWPROBE_TIMER_ACTIVE;
+diff --git a/src/plugins/flowprobe/flowprobe.h b/src/plugins/flowprobe/flowprobe.h
+index 1fde5f94491..eabceb437d6 100644
+--- a/src/plugins/flowprobe/flowprobe.h
++++ b/src/plugins/flowprobe/flowprobe.h
+@@ -75,6 +75,8 @@ typedef struct
+   vlib_frame_t **frames_per_worker;
+   /** next record offset, per worker thread */
+   u16 *next_record_offset_per_worker;
++  /** header space reserved in the buffer under construction, per worker */
++  u16 *header_size_per_worker;
+ } flowprobe_protocol_context_t;
+ 
+ typedef struct __attribute__ ((aligned (8))) {
+diff --git a/src/plugins/flowprobe/node.c b/src/plugins/flowprobe/node.c
+index 03511689dda..c2083e213e6 100644
+--- a/src/plugins/flowprobe/node.c
++++ b/src/plugins/flowprobe/node.c
+@@ -114,7 +114,8 @@ vlib_node_registration_t flowprobe_flush_l2_node;
+ _(COLLISION, "Hash table collisions")		\
+ _(BUFFER, "Buffer allocation error")		\
+ _(EXPORTED_PACKETS, "Exported packets")		\
+-_(INPATH, "Exported packets in path")
++_(INPATH, "Exported packets in path")		\
++_(COLLECTOR_AF_CHANGED, "Export buffers dropped on collector family change")
+ 
+ typedef enum
+ {
+@@ -539,10 +540,14 @@ add_to_flow_record_state (vlib_main_t *vm, vlib_node_runtime_t *node,
+ }
+ 
+ static u16
+-flowprobe_get_headersize (void)
++flowprobe_get_headersize (const ipfix_exporter_t *exp)
+ {
+-  return sizeof (ip4_header_t) + sizeof (udp_header_t) +
+-    sizeof (ipfix_message_header_t) + sizeof (ipfix_set_header_t);
++  u16 ip_size = ip_addr_version (&exp->ipfix_collector) == AF_IP6 ?
++		  sizeof (ip6_header_t) :
++		  sizeof (ip4_header_t);
++
++  return ip_size + sizeof (udp_header_t) + sizeof (ipfix_message_header_t) +
++	 sizeof (ipfix_set_header_t);
+ }
+ 
+ static void
+@@ -553,22 +558,43 @@ flowprobe_export_send (vlib_main_t * vm, vlib_buffer_t * b0,
+   flow_report_main_t *frm = &flow_report_main;
+   ipfix_exporter_t *exp = pool_elt_at_index (frm->exporters, 0);
+   vlib_frame_t *f;
+-  ip4_ipfix_template_packet_t *tp;
+   ipfix_set_header_t *s;
+   ipfix_message_header_t *h;
+-  ip4_header_t *ip;
++  ip4_header_t *ip = 0;
++  ip6_header_t *ip6 = 0;
+   udp_header_t *udp;
+   flowprobe_record_t flags = fm->context[which].flags;
+   u32 my_cpu_number = vm->thread_index;
++  bool is_ip6 = ip_addr_version (&exp->ipfix_collector) == AF_IP6;
++  u16 ip_size = is_ip6 ? sizeof (*ip6) : sizeof (*ip);
++  u32 lookup_node_index =
++    is_ip6 ? ip6_lookup_node.index : ip4_lookup_node.index;
+ 
+   /* Fill in header */
+   flow_report_stream_t *stream;
+ 
+   /* Nothing to send */
+   if (fm->context[which].next_record_offset_per_worker[my_cpu_number] <=
+-      flowprobe_get_headersize ())
++      flowprobe_get_headersize (exp))
+     return;
+ 
++  /* The exporter was disabled after these records were buffered */
++  if (PREDICT_FALSE (ip_address_is_zero (&exp->ipfix_collector) ||
++		     ip_address_is_zero (&exp->src_address)))
++    {
++      u32 bi0 = vlib_get_buffer_index (vm, b0);
++
++      vlib_buffer_free (vm, &bi0, 1);
++      fm->context[which].buffers_per_worker[my_cpu_number] = 0;
++      fm->context[which].next_record_offset_per_worker[my_cpu_number] =
++	flowprobe_get_headersize (exp);
++      return;
++    }
++
++  /* flowprobe_get_buffer () discards buffers built for the other family */
++  ASSERT (fm->context[which].header_size_per_worker[my_cpu_number] ==
++	  flowprobe_get_headersize (exp));
++
+   u32 i, index = vec_len (exp->streams);
+   for (i = 0; i < index; i++)
+     if (exp->streams[i].domain_id == 1)
+@@ -583,18 +609,33 @@ flowprobe_export_send (vlib_main_t * vm, vlib_buffer_t * b0,
+     }
+   stream = &exp->streams[index];
+ 
+-  tp = vlib_buffer_get_current (b0);
+-  ip = (ip4_header_t *) & tp->ip4;
+-  udp = (udp_header_t *) (ip + 1);
++  if (is_ip6)
++    {
++      ip6 = vlib_buffer_get_current (b0);
++      udp = (udp_header_t *) (ip6 + 1);
++
++      ip6->ip_version_traffic_class_and_flow_label =
++	clib_host_to_net_u32 (6 << 28);
++      ip6->hop_limit = 254;
++      ip6->protocol = IP_PROTOCOL_UDP;
++      ip6->src_address = exp->src_address.ip.ip6;
++      ip6->dst_address = exp->ipfix_collector.ip.ip6;
++    }
++  else
++    {
++      ip = vlib_buffer_get_current (b0);
++      udp = (udp_header_t *) (ip + 1);
++
++      ip->ip_version_and_header_length = 0x45;
++      ip->ttl = 254;
++      ip->protocol = IP_PROTOCOL_UDP;
++      ip->flags_and_fragment_offset = 0;
++      ip->src_address.as_u32 = exp->src_address.ip.ip4.as_u32;
++      ip->dst_address.as_u32 = exp->ipfix_collector.ip.ip4.as_u32;
++    }
+   h = (ipfix_message_header_t *) (udp + 1);
+   s = (ipfix_set_header_t *) (h + 1);
+ 
+-  ip->ip_version_and_header_length = 0x45;
+-  ip->ttl = 254;
+-  ip->protocol = IP_PROTOCOL_UDP;
+-  ip->flags_and_fragment_offset = 0;
+-  ip->src_address.as_u32 = exp->src_address.ip.ip4.as_u32;
+-  ip->dst_address.as_u32 = exp->ipfix_collector.ip.ip4.as_u32;
+   udp->src_port = clib_host_to_net_u16 (stream->src_port);
+   udp->dst_port = clib_host_to_net_u16 (exp->collector_port);
+   udp->checksum = 0;
+@@ -609,34 +650,52 @@ flowprobe_export_send (vlib_main_t * vm, vlib_buffer_t * b0,
+   h->sequence_number = stream->sequence_number++;
+   h->sequence_number = clib_host_to_net_u32 (h->sequence_number);
+ 
+-  s->set_id_length = ipfix_set_id_length (fm->template_reports[flags],
+-					  b0->current_length -
+-					  (sizeof (*ip) + sizeof (*udp) +
+-					   sizeof (*h)));
+-  h->version_length = version_length (b0->current_length -
+-				      (sizeof (*ip) + sizeof (*udp)));
++  s->set_id_length = ipfix_set_id_length (
++    fm->template_reports[flags],
++    b0->current_length - (ip_size + sizeof (*udp) + sizeof (*h)));
++  h->version_length =
++    version_length (b0->current_length - (ip_size + sizeof (*udp)));
+ 
+-  ip->length = clib_host_to_net_u16 (b0->current_length);
++  if (is_ip6)
++    {
++      int bogus_length = 0;
+ 
+-  ip->checksum = ip4_header_checksum (ip);
+-  udp->length = clib_host_to_net_u16 (b0->current_length - sizeof (*ip));
++      udp->length = clib_host_to_net_u16 (b0->current_length - ip_size);
++      ip6->payload_length = udp->length;
+ 
+-  if (exp->udp_checksum)
+-    {
+-      /* RFC 7011 section 10.3.2. */
+-      udp->checksum = ip4_tcp_udp_compute_checksum (vm, b0, ip);
++      /* RFC 8200 section 8.1: mandatory over IPv6, whatever udp_checksum */
++      udp->checksum =
++	ip6_tcp_udp_icmp_compute_checksum (vm, b0, ip6, &bogus_length);
+       if (udp->checksum == 0)
+ 	udp->checksum = 0xffff;
+     }
++  else
++    {
++      ip->length = clib_host_to_net_u16 (b0->current_length);
++
++      ip->checksum = ip4_header_checksum (ip);
++      udp->length = clib_host_to_net_u16 (b0->current_length - ip_size);
++
++      if (exp->udp_checksum)
++	{
++	  /* RFC 7011 section 10.3.2. */
++	  udp->checksum = ip4_tcp_udp_compute_checksum (vm, b0, ip);
++	  if (udp->checksum == 0)
++	    udp->checksum = 0xffff;
++	}
++
++      ASSERT (ip4_header_checksum_is_valid (ip));
++    }
+ 
+-  ASSERT (ip4_header_checksum_is_valid (ip));
++  /* The collector's table may have changed since the buffer was started */
++  vnet_buffer (b0)->sw_if_index[VLIB_TX] = exp->fib_index;
+ 
+   /* Find or allocate a frame */
+   f = fm->context[which].frames_per_worker[my_cpu_number];
+   if (PREDICT_FALSE (f == 0))
+     {
+       u32 *to_next;
+-      f = vlib_get_frame_to_node (vm, ip4_lookup_node.index);
++      f = vlib_get_frame_to_node (vm, lookup_node_index);
+       fm->context[which].frames_per_worker[my_cpu_number] = f;
+       u32 bi0 = vlib_get_buffer_index (vm, b0);
+ 
+@@ -646,14 +705,14 @@ flowprobe_export_send (vlib_main_t * vm, vlib_buffer_t * b0,
+       f->n_vectors = 1;
+     }
+ 
+-  vlib_put_frame_to_node (vm, ip4_lookup_node.index, f);
++  vlib_put_frame_to_node (vm, lookup_node_index, f);
+   vlib_node_increment_counter (vm, flowprobe_output_l2_node.index,
+ 			       FLOWPROBE_ERROR_EXPORTED_PACKETS, 1);
+ 
+   fm->context[which].frames_per_worker[my_cpu_number] = 0;
+   fm->context[which].buffers_per_worker[my_cpu_number] = 0;
+   fm->context[which].next_record_offset_per_worker[my_cpu_number] =
+-    flowprobe_get_headersize ();
++    flowprobe_get_headersize (exp);
+ }
+ 
+ static vlib_buffer_t *
+@@ -664,10 +723,29 @@ flowprobe_get_buffer (vlib_main_t * vm, flowprobe_variant_t which)
+   vlib_buffer_t *b0;
+   u32 bi0;
+   u32 my_cpu_number = vm->thread_index;
++  u16 header_size = flowprobe_get_headersize (exp);
+ 
+   /* Find or allocate a buffer */
+   b0 = fm->context[which].buffers_per_worker[my_cpu_number];
+ 
++  /*
++   * The buffer reserves room for the IP header of the collector family it
++   * was started for. After a change to the other family its records sit at
++   * the wrong offset for the new header, so drop it instead of sending it.
++   */
++  if (PREDICT_FALSE (
++	b0 != 0 && fm->context[which].header_size_per_worker[my_cpu_number] !=
++		     header_size))
++    {
++      if (fm->context[which].next_record_offset_per_worker[my_cpu_number] >
++	  fm->context[which].header_size_per_worker[my_cpu_number])
++	vlib_node_increment_counter (vm, flowprobe_output_l2_node.index,
++				     FLOWPROBE_ERROR_COLLECTOR_AF_CHANGED, 1);
++      bi0 = vlib_get_buffer_index (vm, b0);
++      vlib_buffer_free (vm, &bi0, 1);
++      b0 = fm->context[which].buffers_per_worker[my_cpu_number] = 0;
++    }
++
+   /* Need to allocate a buffer? */
+   if (PREDICT_FALSE (b0 == 0))
+     {
+@@ -683,13 +761,13 @@ flowprobe_get_buffer (vlib_main_t * vm, flowprobe_variant_t which)
+ 	vlib_get_buffer (vm, bi0);
+ 
+       b0->current_data = 0;
+-      b0->current_length = flowprobe_get_headersize ();
++      b0->current_length = header_size;
+       b0->flags |=
+ 	(VLIB_BUFFER_TOTAL_LENGTH_VALID | VNET_BUFFER_F_FLOW_REPORT);
+       vnet_buffer (b0)->sw_if_index[VLIB_RX] = 0;
+-      vnet_buffer (b0)->sw_if_index[VLIB_TX] = exp->fib_index;
+       fm->context[which].next_record_offset_per_worker[my_cpu_number] =
+ 	b0->current_length;
++      fm->context[which].header_size_per_worker[my_cpu_number] = header_size;
+     }
+ 
+   return b0;
+@@ -706,17 +784,18 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+   bool collect_l4 = false;
+   flowprobe_variant_t which = e->key.which;
+   flowprobe_record_t flags = fm->context[which].flags;
+-  u16 offset =
+-    fm->context[which].next_record_offset_per_worker[my_cpu_number];
+-
+-  if (offset < flowprobe_get_headersize ())
+-    offset = flowprobe_get_headersize ();
++  u16 offset;
+ 
++  /* Before reading the offset: this may drop a buffer of the other family */
+   b0 = flowprobe_get_buffer (vm, which);
+   /* No available buffer, what to do... */
+   if (b0 == 0)
+     return;
+ 
++  offset = fm->context[which].next_record_offset_per_worker[my_cpu_number];
++  if (offset < flowprobe_get_headersize (exp))
++    offset = flowprobe_get_headersize (exp);
++
+   if (flags & FLOW_RECORD_L3)
+     {
+       collect_ip4 = which == FLOW_VARIANT_L2_IP4 || which == FLOW_VARIANT_IP4;
+diff --git a/src/vnet/ipfix-export/flow_api.c b/src/vnet/ipfix-export/flow_api.c
+index 0b287335bbf..40d30f8f9b3 100644
+--- a/src/vnet/ipfix-export/flow_api.c
++++ b/src/vnet/ipfix-export/flow_api.c
+@@ -71,6 +71,7 @@ vl_api_set_ipfix_exporter_t_internal (
+   ipfix_exporter_t *exp;
+   vl_api_registration_t *reg;
+   ip_address_t collector, src;
++  ip_address_family_t af;
+   u16 collector_port = UDP_DST_PORT_ipfix;
+   u32 path_mtu;
+   u32 template_interval;
+@@ -83,61 +84,51 @@ vl_api_set_ipfix_exporter_t_internal (
+   if (!reg)
+     return VNET_API_ERROR_UNIMPLEMENTED;
+ 
+-  if (use_index_0)
+-    {
+-      /*
+-       * In this case we update the existing exporter. There is no delete
+-       * for exp[0]
+-       */
+-      exp = &frm->exporters[0];
++  /* ip_address_decode2 leaves the output untouched for an unknown family */
++  if (ip_address_family_decode (mp_collector_address->af, &af))
++    return VNET_API_ERROR_INVALID_ADDRESS_FAMILY;
++  ip_address_decode2 (mp_collector_address, &collector);
++  if (ip_address_family_decode (mp_src_address->af, &af))
++    return VNET_API_ERROR_INVALID_ADDRESS_FAMILY;
++  ip_address_decode2 (mp_src_address, &src);
+ 
+-      /* Collector address must be IPv4 for exp[0] */
+-      collector.version = AF_IP4;
+-      ip4_address_decode (mp_collector_address->un.ip4, &collector.ip.ip4);
+-    }
+-  else
++  /* There is no delete for exp[0] */
++  if (!use_index_0 && !is_create)
+     {
+-      ip_address_decode2 (mp_collector_address, &collector);
+-      if (is_create)
+-	{
+-	  exp = vnet_ipfix_exporter_lookup (&collector);
+-	  if (!exp)
+-	    {
+-	      /* Create a new exporter instead of updating an existing one */
+-	      if (pool_elts (frm->exporters) >= IPFIX_EXPORTERS_MAX)
+-		return VNET_API_ERROR_INVALID_VALUE;
+-	      pool_get (frm->exporters, exp);
+-	    }
+-	}
+-      else
+-	{
+-	  /* Delete the exporter */
+-	  exp = vnet_ipfix_exporter_lookup (&collector);
+-	  if (!exp)
+-	    return VNET_API_ERROR_NO_SUCH_ENTRY;
++      /* Delete the exporter */
++      exp = vnet_ipfix_exporter_lookup (&collector);
++      if (!exp)
++	return VNET_API_ERROR_NO_SUCH_ENTRY;
+ 
+-	  pool_put (frm->exporters, exp);
+-	  return 0;
+-	}
++      pool_put (frm->exporters, exp);
++      return 0;
+     }
+ 
+   collector_port = ntohs (mp_collector_port);
+   if (collector_port == (u16) ~ 0)
+     collector_port = UDP_DST_PORT_ipfix;
+-  ip_address_decode2 (mp_src_address, &src);
+-  fib_id = ntohl (mp_vrf_id);
+ 
+-  ip4_main_t *im = &ip4_main;
++  /*
++   * A zero collector disables exp[0]. Its family used to be ignored, so a
++   * client may send one that differs from src: take the family of src.
++   */
++  if (use_index_0 && ip_address_is_zero (&collector))
++    {
++      ip_address_reset (&collector);
++      ip_addr_version (&collector) = ip_addr_version (&src);
++    }
++
++  fib_id = ntohl (mp_vrf_id);
+   if (fib_id == ~0)
+     {
+       fib_index = ~0;
+     }
+   else
+     {
+-      uword *p = hash_get (im->fib_index_by_table_id, fib_id);
+-      if (!p)
++      fib_index = fib_table_find (
++	ip_address_family_to_fib_proto (ip_addr_version (&collector)), fib_id);
++      if (fib_index == ~0)
+ 	return VNET_API_ERROR_NO_SUCH_FIB;
+-      fib_index = p[0];
+     }
+ 
+   path_mtu = ntohl (mp_path_mtu);
+@@ -163,6 +154,24 @@ vl_api_set_ipfix_exporter_t_internal (
+   if (path_mtu < 68)
+     return VNET_API_ERROR_INVALID_VALUE;
+ 
++  /* After all checks, so a rejected create leaves no new exporter behind */
++  if (use_index_0)
++    {
++      /* In this case we update the existing exporter */
++      exp = &frm->exporters[0];
++    }
++  else
++    {
++      exp = vnet_ipfix_exporter_lookup (&collector);
++      if (!exp)
++	{
++	  /* Create a new exporter instead of updating an existing one */
++	  if (pool_elts (frm->exporters) >= IPFIX_EXPORTERS_MAX)
++	    return VNET_API_ERROR_INVALID_VALUE;
++	  pool_get (frm->exporters, exp);
++	}
++    }
++
+   /* Calculate how much header data we need. */
+   if (collector.version == AF_IP4)
+     ip_header_size = sizeof (ip4_header_t);
+@@ -192,6 +201,17 @@ vl_api_set_ipfix_exporter_t_internal (
+   return 0;
+ }
+ 
++/* fib_index belongs to the table of the collector's address family */
++static u32
++ipfix_exporter_vrf_id (const ipfix_exporter_t *exp)
++{
++  if (exp->fib_index == ~0)
++    return ~0;
++  return fib_table_get_table_id (
++    exp->fib_index,
++    ip_address_family_to_fib_proto (ip_addr_version (&exp->ipfix_collector)));
++}
++
+ static void
+ vl_api_set_ipfix_exporter_t_handler (vl_api_set_ipfix_exporter_t *mp)
+ {
+@@ -226,8 +246,6 @@ vl_api_ipfix_exporter_dump_t_handler (vl_api_ipfix_exporter_dump_t * mp)
+   ipfix_exporter_t *exp = pool_elt_at_index (flow_report_main.exporters, 0);
+   vl_api_registration_t *reg;
+   vl_api_ipfix_exporter_details_t *rmp;
+-  ip4_main_t *im = &ip4_main;
+-  u32 vrf_id;
+ 
+   reg = vl_api_client_index_to_registration (mp->client_index);
+   if (!reg)
+@@ -243,11 +261,7 @@ vl_api_ipfix_exporter_dump_t_handler (vl_api_ipfix_exporter_dump_t * mp)
+   rmp->collector_port = htons (exp->collector_port);
+   ip_address_encode2 (&exp->src_address, &rmp->src_address);
+ 
+-  if (exp->fib_index == ~0)
+-    vrf_id = ~0;
+-  else
+-    vrf_id = im->fibs[exp->fib_index].ft_table_id;
+-  rmp->vrf_id = htonl (vrf_id);
++  rmp->vrf_id = htonl (ipfix_exporter_vrf_id (exp));
+   rmp->path_mtu = htonl (exp->path_mtu);
+   rmp->template_interval = htonl (exp->template_interval);
+   rmp->udp_checksum = (exp->udp_checksum != 0);
+@@ -259,18 +273,11 @@ static void
+ ipfix_all_fill_details (vl_api_ipfix_all_exporter_details_t *rmp,
+ 			ipfix_exporter_t *exp)
+ {
+-  ip4_main_t *im = &ip4_main;
+-  u32 vrf_id;
+-
+   ip_address_encode2 (&exp->ipfix_collector, &rmp->collector_address);
+   rmp->collector_port = htons (exp->collector_port);
+   ip_address_encode2 (&exp->src_address, &rmp->src_address);
+ 
+-  if (exp->fib_index == ~0)
+-    vrf_id = ~0;
+-  else
+-    vrf_id = im->fibs[exp->fib_index].ft_table_id;
+-  rmp->vrf_id = htonl (vrf_id);
++  rmp->vrf_id = htonl (ipfix_exporter_vrf_id (exp));
+   rmp->path_mtu = htonl (exp->path_mtu);
+   rmp->template_interval = htonl (exp->template_interval);
+   rmp->udp_checksum = (exp->udp_checksum != 0);
+diff --git a/src/vnet/ipfix-export/flow_report.c b/src/vnet/ipfix-export/flow_report.c
+index 7d94b4aa6e2..b5b20eba434 100644
+--- a/src/vnet/ipfix-export/flow_report.c
++++ b/src/vnet/ipfix-export/flow_report.c
+@@ -19,6 +19,7 @@
+ #include <vnet/ipfix-export/flow_report.h>
+ #include <vnet/api_errno.h>
+ #include <vnet/udp/udp.h>
++#include <vnet/fib/fib_table.h>
+ 
+ flow_report_main_t flow_report_main;
+ 
+@@ -767,8 +768,9 @@ set_ipfix_exporter_command_fn (vlib_main_t * vm,
+   flow_report_main_t *frm = &flow_report_main;
+   ip_address_t collector = IP_ADDRESS_V4_ALL_0S, src = IP_ADDRESS_V4_ALL_0S;
+   u16 collector_port = UDP_DST_PORT_ipfix;
+-  u32 fib_id;
++  u32 fib_id = ~0;
+   u32 fib_index = ~0;
++  bool fib_id_set = false;
+ 
+   u32 path_mtu = 512;		// RFC 7011 section 10.3.3.
+   u32 template_interval = 20;
+@@ -778,22 +780,15 @@ set_ipfix_exporter_command_fn (vlib_main_t * vm,
+ 
+   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+     {
+-      if (unformat (input, "collector %U", unformat_ip4_address,
+-		    &collector.ip.ip4))
++      if (unformat (input, "collector %U", unformat_ip_address, &collector))
+ 	;
+       else if (unformat (input, "port %U", unformat_udp_port,
+ 			 &collector_port))
+ 	;
+-      else if (unformat (input, "src %U", unformat_ip4_address, &src.ip.ip4))
++      else if (unformat (input, "src %U", unformat_ip_address, &src))
+ 	;
+       else if (unformat (input, "fib-id %u", &fib_id))
+-	{
+-	  ip4_main_t *im = &ip4_main;
+-	  uword *p = hash_get (im->fib_index_by_table_id, fib_id);
+-	  if (!p)
+-	    return clib_error_return (0, "fib ID %d doesn't exist\n", fib_id);
+-	  fib_index = p[0];
+-	}
++	fib_id_set = true;
+       else if (unformat (input, "path-mtu %u", &path_mtu))
+ 	;
+       else if (unformat (input, "template-interval %u", &template_interval))
+@@ -804,6 +799,22 @@ set_ipfix_exporter_command_fn (vlib_main_t * vm,
+ 	break;
+     }
+ 
++  /* A zero collector disables the exporter: take the family of src */
++  if (ip_address_is_zero (&collector))
++    {
++      ip_address_reset (&collector);
++      ip_addr_version (&collector) = ip_addr_version (&src);
++    }
++
++  /* The table ID is resolved in the collector's address family */
++  if (fib_id_set)
++    {
++      fib_index = fib_table_find (
++	ip_address_family_to_fib_proto (ip_addr_version (&collector)), fib_id);
++      if (fib_index == ~0)
++	return clib_error_return (0, "fib ID %d doesn't exist\n", fib_id);
++    }
++
+   /*
+    * If the collector address is set then the src must be too.
+    * Collector address can be set to 0 to disable exporter
+@@ -843,16 +854,17 @@ set_ipfix_exporter_command_fn (vlib_main_t * vm,
+   exp->template_interval = template_interval;
+   exp->udp_checksum = udp_checksum;
+ 
+-  if (collector.ip.ip4.as_u32)
++  if (!ip_address_is_zero (&exp->ipfix_collector))
+     vlib_cli_output (vm,
+ 		     "Collector %U, src address %U, "
+ 		     "fib index %d, path MTU %u, "
+ 		     "template resend interval %us, "
+ 		     "udp checksum %s",
+-		     format_ip4_address, &exp->ipfix_collector.ip.ip4,
+-		     format_ip4_address, &exp->src_address.ip.ip4, fib_index,
++		     format_ip_address, &exp->ipfix_collector,
++		     format_ip_address, &exp->src_address, fib_index,
+ 		     path_mtu, template_interval,
+-		     udp_checksum ? "enabled" : "disabled");
++		     (udp_checksum || ip_addr_version (&collector) == AF_IP6) ?
++		       "enabled" : "disabled");
+   else
+     vlib_cli_output (vm, "IPFIX Collector is disabled");
+ 
+@@ -864,8 +876,8 @@ set_ipfix_exporter_command_fn (vlib_main_t * vm,
+ VLIB_CLI_COMMAND (set_ipfix_exporter_command, static) = {
+     .path = "set ipfix exporter",
+     .short_help = "set ipfix exporter "
+-                  "collector <ip4-address> [port <port>] "
+-                  "src <ip4-address> [fib-id <fib-id>] "
++                  "collector <ip-address> [port <port>] "
++                  "src <ip-address> [fib-id <fib-id>] "
+                   "[path-mtu <path-mtu>] "
+                   "[template-interval <template-interval>] "
+                   "[udp-checksum]",
+
+From a9199cca508aa4551b7dfbf6f1062cbef7ecc411 Mon Sep 17 00:00:00 2001
+From: Ritika Chopra <r.chopra@vyos.io>
+Date: Wed, 9 Dec 2026 12:37:28 -0700
+Subject: [PATCH 2/7] tests: T8406: flowprobe IPv6 collector support validation
+
+---
+ test/test_flowprobe.py    | 420 ++++++++++++++++++++++++++++++++++++++
+ test/test_ipfix_export.py | 148 +++++++++++++-
+ 2 files changed, 567 insertions(+), 1 deletion(-)
+
+diff --git a/test/test_flowprobe.py b/test/test_flowprobe.py
+index bf77f154907..aa2c77939cd 100644
+--- a/test/test_flowprobe.py
++++ b/test/test_flowprobe.py
+@@ -166,6 +166,18 @@ def verify_templates(self, decoder=None, timeout=1, count=3, field_count_in=None
+         return templates
+ 
+ 
++class VppCFLOW6(VppCFLOW):
++    """CFLOW object exporting to the test's IPv6 collector"""
++
++    def enable_exporter(self):
++        self._test.vapi.set_ipfix_exporter(
++            collector_address=self._test.collector.remote_ip6,
++            src_address=self._test.collector.local_ip6,
++            path_mtu=self._mtu,
++            template_interval=self._timeout,
++        )
++
++
+ class MethodHolder(VppTestCase):
+     """Flow-per-packet plugin: test L2, IP4, IP6 reporting"""
+ 
+@@ -1620,5 +1632,413 @@ def test_0001(self):
+         self.logger.info("FFP_TEST_FINISH_0001")
+ 
+ 
++@tag_run_solo
++@tag_fixme_vpp_workers
++@tag_fixme_debian11
++@unittest.skipIf(
++    "flowprobe" in config.excluded_plugins, "Exclude Flowprobe plugin tests"
++)
++class CollectorIP6(MethodHolder):
++    """Export to an IPv6 collector"""
++
++    @classmethod
++    def setUpClass(cls):
++        super(CollectorIP6, cls).setUpClass()
++        try:
++            # pg5 and pg6 carry the IPv6 datapath traffic
++            cls.pg3.config_ip6()
++            cls.pg3.resolve_ndp()
++            cls.pg3.disable_ipv6_ra()
++            cls.collector = cls.pg3
++        except Exception:
++            super(CollectorIP6, cls).tearDownClass()
++            raise
++
++    @classmethod
++    def tearDownClass(cls):
++        super(CollectorIP6, cls).tearDownClass()
++
++    def verify_ip6_export(self, p):
++        """IPFIX message to the IPv6 collector with valid headers"""
++        self.assertEqual(p[IPv6].version, 6)
++        self.assertEqual(p[IPv6].tc, 0)
++        self.assertEqual(p[IPv6].fl, 0)
++        self.assertEqual(p[IPv6].nh, 17)
++        self.assertEqual(p[IPv6].src, self.collector.local_ip6)
++        self.assertEqual(p[IPv6].dst, self.collector.remote_ip6)
++        self.assertEqual(p[IPv6].plen, len(p[IPv6].payload))
++        self.assertEqual(p[UDP].len, len(p[UDP]))
++        # mandatory over IPv6 even though udp-checksum is not configured
++        self.assertNotEqual(p[UDP].chksum, 0)
++        self.assert_checksum_valid(p, "UDP")
++        self.assertEqual(p[IPFIX].version, 10)
++        self.assertEqual(p[IPFIX].length, len(p[IPFIX]))
++        self.assertEqual(p[IPFIX].observationDomainID, 1)
++
++    def verify_ip4_export(self, p):
++        """IPFIX message to the IPv4 collector with valid headers"""
++        self.assertEqual(p[IP].version, 4)
++        self.assertEqual(p[IP].proto, 17)
++        self.assertEqual(p[IP].src, self.pg0.local_ip4)
++        self.assertEqual(p[IP].dst, self.pg0.remote_ip4)
++        self.assertEqual(p[IP].len, len(p[IP]))
++        self.assert_ip_checksum_valid(p)
++        self.assertEqual(p[UDP].len, len(p[UDP]))
++        self.assertEqual(p[IPFIX].version, 10)
++        self.assertEqual(p[IPFIX].length, len(p[IPFIX]))
++        self.assertEqual(p[IPFIX].observationDomainID, 1)
++
++    def wait_for_templates(self, intf, count, timeout=5):
++        """Return the IPFIX packets captured on intf once count templates are in"""
++        deadline = time.time() + timeout
++        while True:
++            cap = intf._get_capture(1)
++            pkts = [p for p in (cap.res if cap else []) if p.haslayer(IPFIX)]
++            if len([p for p in pkts if p.haslayer(Template)]) >= count:
++                return pkts
++            if time.time() > deadline:
++                self.fail("%d templates not received on %s" % (count, intf.name))
++            self.sleep(0.2)
++
++    def ip4_flows(self, first_sport, count):
++        """count one-packet flows, pg7 to pg8"""
++        return [
++            (
++                Ether(dst=self.pg7.local_mac, src=self.pg7.remote_mac)
++                / IP(src=self.pg7.remote_ip4, dst=self.pg8.remote_ip4)
++                / UDP(sport=first_sport + i, dport=4321)
++                / Raw(b"\xa5" * 100)
++            )
++            for i in range(count)
++        ]
++
++    def add_route_9001(self):
++        route = VppIpRoute(
++            self,
++            "9.0.0.0",
++            24,
++            [VppRoutePath(self.pg8._remote_hosts[0].ip4, self.pg8.sw_if_index)],
++        )
++        route.add_vpp_config()
++
++    def flow_packets(self):
++        return [
++            (
++                Ether(dst=self.pg7.local_mac, src=self.pg7.remote_mac)
++                / IP(src=self.pg7.remote_ip4, dst="9.0.0.100")
++                / TCP(sport=1234, dport=4321, flags=80)
++                / Raw(b"\xa5" * 100)
++            )
++        ]
++
++    def test_ip6_collector(self):
++        """templates and data records reach an IPv6 collector"""
++        self.pg_enable_capture(self.pg_interfaces)
++
++        # No timers: flowprobe sizes its state tables for the first mode used
++        ipfix = VppCFLOW6(test=self, intf="pg8", datapath="ip4")
++        ipfix.add_vpp_config()
++        try:
++            self.add_route_9001()
++
++            ipfix_decoder = IPFIXDecoder()
++            p = self.wait_for_cflow_packet(self.collector, 2, 5)
++            self.verify_ip6_export(p)
++            ipfix_decoder.add_template(p.getlayer(Template))
++            template_id = p[Template].templateID
++
++            self.pkts = self.flow_packets()
++            self.send_packets(src_if=self.pg7, dst_if=self.pg8)
++            self.vapi.ipfix_flush()
++
++            cflow = self.wait_for_cflow_packet(self.collector, template_id, 5)
++            self.verify_ip6_export(cflow)
++            record = ipfix_decoder.decode_data_set(cflow.getlayer(Set))[0]
++            self.assertEqual(inet_ntop(socket.AF_INET, record[8]), self.pg7.remote_ip4)
++            self.assertEqual(inet_ntop(socket.AF_INET, record[12]), "9.0.0.100")
++            self.assertEqual(int(binascii.hexlify(record[2]), 16), 1)
++        finally:
++            ipfix.remove_vpp_config()
++
++    def check_variant(self, datapath, layer):
++        """Flows of one variant and record layer set reach the IPv6 collector"""
++        intf = {"l2": "pg2", "ip4": "pg8", "ip6": "pg6"}[datapath]
++        traffic = {"l2": ["v4", "v6"], "ip4": ["v4"], "ip6": ["v6"]}[datapath]
++
++        self.pg_enable_capture(self.pg_interfaces)
++        ipfix = VppCFLOW6(test=self, intf=intf, datapath=datapath, layer=layer)
++        ipfix.add_vpp_config()
++        try:
++            self.check_variant_records(datapath, layer, traffic)
++        finally:
++            ipfix.remove_vpp_config()
++
++    def check_variant_records(self, datapath, layer, traffic):
++        src_if, dst_if = {
++            "l2": (self.pg1, self.pg2),
++            "ip4": (self.pg7, self.pg8),
++            "ip6": (self.pg5, self.pg6),
++        }[datapath]
++        # The L2 datapath has a template for non-IP flows if l2 is recorded and
++        # one each for IPv4 and IPv6 flows if l3 or l4 is, in this order
++        ip_templates = datapath != "l2" or "l3" in layer or "l4" in layer
++        if datapath != "l2":
++            n_templates = 1
++        else:
++            n_templates = ("l2" in layer) + 2 * ip_templates
++
++        decoder = IPFIXDecoder()
++        template_ids = []
++        for _ in range(n_templates):
++            p = self.wait_for_cflow_packet(self.collector, 2, 5)
++            self.verify_ip6_export(p)
++            decoder.add_template(p.getlayer(Template))
++            template_ids.append(p[Template].templateID)
++
++        field_count = TMPL_COMMON_FIELD_COUNT
++        if "l2" in layer:
++            field_count += TMPL_L2_FIELD_COUNT
++        if "l3" in layer:
++            field_count += TMPL_L3_FIELD_COUNT
++        if "l4" in layer:
++            field_count += TMPL_L4_FIELD_COUNT
++
++        for ip_ver in traffic:
++            fields = {2: "packets"}
++            if "l2" in layer:
++                fields[256] = 8 if ip_ver == "v4" else 56710
++            if "l3" in layer:
++                fields[4] = 17
++                fields[8 if ip_ver == "v4" else 27] = "src_ip"
++                fields[12 if ip_ver == "v4" else 28] = "dst_ip"
++            if "l4" in layer:
++                fields[7] = "sport"
++                fields[11] = "dport"
++
++            self.create_stream(
++                src_if=src_if, dst_if=dst_if, packets=1, size=200, ip_ver=ip_ver
++            )
++            self.pg_enable_capture([self.collector])
++            capture = self.send_packets(src_if=src_if, dst_if=dst_if)
++            self.vapi.ipfix_flush()
++
++            if datapath == "l2" and ip_templates:
++                template_id = template_ids[-2 if ip_ver == "v4" else -1]
++            else:
++                template_id = template_ids[0]
++            cflow = self.wait_for_cflow_packet(self.collector, template_id, 5)
++            self.verify_ip6_export(cflow)
++            records = decoder.decode_data_set(cflow.getlayer(Set))
++            self.assertEqual(len(records), 1)
++            # The helper skips every check for a record with a zero interface
++            self.assertEqual(
++                int(binascii.hexlify(records[0][10]), 16), src_if.sw_if_index
++            )
++            self.assertEqual(
++                int(binascii.hexlify(records[0][14]), 16), dst_if.sw_if_index
++            )
++            self.verify_cflow_data_detail(
++                decoder,
++                capture,
++                cflow,
++                fields,
++                ip_ver=ip_ver,
++                field_count=field_count,
++            )
++
++    def test_ip6_collector_variants(self):
++        """every flow variant and record layer set reaches an IPv6 collector"""
++        for datapath in ("ip4", "ip6", "l2"):
++            for layer in ("l3", "l2 l3 l4", "l2", "l4"):
++                with self.subTest(datapath=datapath, layer=layer):
++                    self.check_variant(datapath, layer)
++
++    def test_collector_family_change(self):
++        """records buffered for IPv4 are not sent to an IPv6 collector"""
++        err = (
++            "/err/flowprobe-output-l2/Export buffers dropped on collector family change"
++        )
++        self.pg_enable_capture(self.pg_interfaces)
++
++        # No timers: records wait in the buffer until it is flushed
++        ipfix = VppCFLOW(test=self, intf="pg8", datapath="ip4")
++        ipfix.add_vpp_config()
++        try:
++            self.add_route_9001()
++            dropped = self.statistics.get_err_counter(err)
++
++            self.pkts = self.flow_packets()
++            self.send_packets(src_if=self.pg7, dst_if=self.pg8)
++
++            # Move to the IPv6 collector while the record is still buffered
++            VppCFLOW6.enable_exporter(ipfix)
++            self.vapi.ipfix_flush()
++            self.sleep(1, "wait for the flush")
++
++            # Unless a periodic flush got it out to IPv4 first, it was dropped
++            cap = self.pg0._get_capture(1)
++            v4_data = [
++                p
++                for p in (cap.res if cap else [])
++                if p.haslayer(Set) and p[Set].setID >= 256
++            ]
++            self.assertEqual(
++                len(v4_data) + self.statistics.get_err_counter(err) - dropped, 1
++            )
++
++            # Only the IPv6 template: nothing went out with a mis-sized header
++            p = self.collector.get_capture(1, timeout=2)[0]
++            self.verify_ip6_export(p)
++            self.assertTrue(p.haslayer(Template))
++            ipfix_decoder = IPFIXDecoder()
++            ipfix_decoder.add_template(p.getlayer(Template))
++            template_id = p[Template].templateID
++
++            # New records go to the IPv6 collector
++            self.pg_enable_capture([self.collector])
++            self.send_packets(src_if=self.pg7, dst_if=self.pg8)
++            self.vapi.ipfix_flush()
++            cflow = self.wait_for_cflow_packet(self.collector, template_id, 5)
++            self.verify_ip6_export(cflow)
++            record = ipfix_decoder.decode_data_set(cflow.getlayer(Set))[0]
++            self.assertEqual(inet_ntop(socket.AF_INET, record[8]), self.pg7.remote_ip4)
++        finally:
++            ipfix.remove_vpp_config()
++
++    def decode_sports(self, pkts, verify):
++        """Verify IPFIX packets of one collector and return the exported sports"""
++        decoder = IPFIXDecoder()
++        for p in pkts:
++            verify(p)
++            if p.haslayer(Template):
++                decoder.add_template(p.getlayer(Template))
++        sports = []
++        for p in pkts:
++            if p.haslayer(Data):
++                for record in decoder.decode_data_set(p.getlayer(Set)):
++                    sports.append(int(binascii.hexlify(record[7]), 16))
++        return sports
++
++    def test_collector_family_switch(self):
++        """IPv4 to IPv6 to IPv4 collector switches with records in flight"""
++        err = (
++            "/err/flowprobe-output-l2/Export buffers dropped on collector family change"
++        )
++        n_flows = 40
++        bursts = {"v4 before": 10000, "v6": 20000, "v4 after": 30000}
++
++        self.pg_enable_capture(self.pg_interfaces)
++        ipfix = VppCFLOW(test=self, intf="pg8", datapath="ip4", layer="l2 l3 l4")
++        ipfix.add_vpp_config()
++        try:
++            self.wait_for_templates(self.pg0, 1)
++            dropped = self.statistics.get_err_counter(err)
++
++            # Each burst fills some export packets and leaves records buffered
++            self.pkts = self.ip4_flows(bursts["v4 before"], n_flows)
++            self.send_packets(src_if=self.pg7, dst_if=self.pg8)
++
++            VppCFLOW6.enable_exporter(ipfix)
++            self.pkts = self.ip4_flows(bursts["v6"], n_flows)
++            self.send_packets(src_if=self.pg7, dst_if=self.pg8)
++            self.wait_for_templates(self.collector, 1)
++
++            ipfix.enable_exporter()
++            self.pkts = self.ip4_flows(bursts["v4 after"], n_flows)
++            self.send_packets(src_if=self.pg7, dst_if=self.pg8)
++            self.vapi.ipfix_flush()
++
++            # The template is sent again to the IPv4 collector after the switch
++            v4_pkts = self.wait_for_templates(self.pg0, 2)
++            cap = self.collector._get_capture(1)
++            v6_pkts = [p for p in (cap.res if cap else []) if p.haslayer(IPFIX)]
++            self.assertFalse([p for p in v4_pkts if p.haslayer(IPv6)])
++
++            v4_sports = self.decode_sports(v4_pkts, self.verify_ip4_export)
++            v6_sports = self.decode_sports(v6_pkts, self.verify_ip6_export)
++
++            def burst(name):
++                return set(range(bursts[name], bursts[name] + n_flows))
++
++            # No record twice, and none to a collector that was not configured
++            self.assertEqual(len(v4_sports), len(set(v4_sports)))
++            self.assertEqual(len(v6_sports), len(set(v6_sports)))
++            self.assertTrue(set(v4_sports) <= burst("v4 before") | burst("v4 after"))
++            self.assertTrue(set(v6_sports) <= burst("v6"))
++            self.assertTrue(burst("v4 after") <= set(v4_sports))
++
++            # Records still buffered at a switch are dropped, and only those
++            lost = len(burst("v4 before") - set(v4_sports)) + len(
++                burst("v6") - set(v6_sports)
++            )
++            n_dropped = self.statistics.get_err_counter(err) - dropped
++            self.assertLessEqual(n_dropped, 2)
++            self.assertEqual(lost > 0, n_dropped > 0)
++            self.assertGreater(len(set(v4_sports) & burst("v4 before")), 0)
++            self.assertGreater(len(v6_sports), 0)
++        finally:
++            ipfix.remove_vpp_config()
++
++    def test_ip6_collector_disable(self):
++        """an IPv6 collector is disabled and enabled again"""
++        self.pg_enable_capture(self.pg_interfaces)
++        ipfix = VppCFLOW6(test=self, intf="pg8", datapath="ip4")
++        ipfix.add_vpp_config()
++        try:
++            self.wait_for_templates(self.collector, 1)
++
++            def disabled(how):
++                if how == "api":
++                    self.vapi.set_ipfix_exporter(
++                        collector_address="::",
++                        src_address=self.collector.local_ip6,
++                        path_mtu=1024,
++                        template_interval=100,
++                    )
++                else:
++                    self.vapi.cli("set ipfix exporter collector 0.0.0.0")
++                exp = self.vapi.ipfix_exporter_dump()[0]
++                self.assertTrue(exp.collector_address.is_unspecified)
++
++                # Neither templates nor data while disabled, buffered or new
++                self.pg_enable_capture([self.pg0, self.collector])
++                self.pkts = self.ip4_flows(40000, 40)
++                self.send_packets(src_if=self.pg7, dst_if=self.pg8)
++                self.vapi.ipfix_flush()
++                self.sleep(2, "wait for anything sent while disabled")
++                self.pg0.assert_nothing_captured(
++                    filter_out_fn=lambda p: not p.haslayer(IPFIX)
++                )
++                self.collector.assert_nothing_captured(
++                    filter_out_fn=lambda p: not p.haslayer(IPFIX)
++                )
++
++            def enabled():
++                self.pg_enable_capture([self.collector])
++                VppCFLOW6.enable_exporter(ipfix)
++                pkts = self.wait_for_templates(self.collector, 1)
++                decoder = IPFIXDecoder()
++                for p in pkts:
++                    self.verify_ip6_export(p)
++                    if p.haslayer(Template):
++                        decoder.add_template(p.getlayer(Template))
++                        template_id = p[Template].templateID
++                self.pg_enable_capture([self.collector])
++                self.pkts = self.ip4_flows(50000, 1)
++                self.send_packets(src_if=self.pg7, dst_if=self.pg8)
++                self.vapi.ipfix_flush()
++                cflow = self.wait_for_cflow_packet(self.collector, template_id, 5)
++                self.verify_ip6_export(cflow)
++                records = decoder.decode_data_set(cflow.getlayer(Set))
++                self.assertIn(50000, [int(binascii.hexlify(r[7]), 16) for r in records])
++
++            disabled("api")
++            enabled()
++            disabled("cli")
++            enabled()
++        finally:
++            ipfix.remove_vpp_config()
++
++
+ if __name__ == "__main__":
+     unittest.main(testRunner=VppTestRunner)
+diff --git a/test/test_ipfix_export.py b/test/test_ipfix_export.py
+index 7cdc1403330..ca1974519a2 100644
+--- a/test/test_ipfix_export.py
++++ b/test/test_ipfix_export.py
+@@ -1,6 +1,8 @@
+ #!/usr/bin/env python3
+ from framework import VppTestCase
+-from ipaddress import IPv4Address
++from ipaddress import IPv4Address, IPv6Address
++from vpp_ip_route import VppIpTable
++from vpp_papi_exceptions import CliFailedCommandError
+ 
+ 
+ class TestIpfixExporter(VppTestCase):
+@@ -182,3 +184,147 @@ def test_create_multipe_exporters(self):
+         self.verify_exporter_detail(
+             exp, IPv4Address(self.pg1.remote_ip4), IPv4Address(self.pg0.local_ip4)
+         )
++
++    def test_exporter_ip6(self):
++        """IPv6 collector on the exporter at index 0"""
++
++        mtu = 1400
++        interval = 20
++
++        self.vapi.set_ipfix_exporter(
++            collector_address=self.pg1.remote_ip6,
++            src_address=self.pg0.local_ip6,
++            path_mtu=mtu,
++            template_interval=interval,
++        )
++        exp = self.vapi.ipfix_exporter_dump()[0]
++        self.verify_exporter_detail(
++            exp, IPv6Address(self.pg1.remote_ip6), IPv6Address(self.pg0.local_ip6)
++        )
++        self.assert_equal(exp.vrf_id, 0)
++
++        # Collector and source must share an address family
++        with self.vapi.assert_negative_api_retval():
++            self.vapi.set_ipfix_exporter(
++                collector_address=self.pg1.remote_ip6,
++                src_address=self.pg0.local_ip4,
++                path_mtu=mtu,
++                template_interval=interval,
++            )
++
++        # A zero collector disables the exporter whatever its family
++        self.vapi.set_ipfix_exporter(
++            collector_address="::",
++            src_address="0.0.0.0",
++            path_mtu=mtu,
++            template_interval=interval,
++        )
++        exp = self.vapi.ipfix_exporter_dump()[0]
++        self.assert_equal(exp.collector_address, IPv4Address("0.0.0.0"))
++
++        # IPv4 keeps working after IPv6 was used
++        self.vapi.set_ipfix_exporter(
++            collector_address=self.pg1.remote_ip4,
++            src_address=self.pg0.local_ip4,
++            path_mtu=mtu,
++            template_interval=interval,
++        )
++        exp = self.vapi.ipfix_exporter_dump()[0]
++        self.verify_exporter_detail(
++            exp, IPv4Address(self.pg1.remote_ip4), IPv4Address(self.pg0.local_ip4)
++        )
++
++        self.vapi.set_ipfix_exporter(
++            collector_address="0.0.0.0",
++            src_address="0.0.0.0",
++            path_mtu=mtu,
++            template_interval=interval,
++        )
++
++    def test_exporter_ip6_vrf(self):
++        """IPv6 collector in a non-default table, API and CLI"""
++
++        # Only an IPv6 table 10 exists, so an IPv4 lookup of it must fail
++        table = VppIpTable(self, 10, is_ip6=1)
++        table.add_vpp_config()
++
++        self.vapi.set_ipfix_exporter(
++            collector_address=self.pg1.remote_ip6,
++            src_address=self.pg0.local_ip6,
++            vrf_id=10,
++            path_mtu=1400,
++            template_interval=20,
++        )
++        exp = self.vapi.ipfix_exporter_dump()[0]
++        self.assert_equal(exp.collector_address, IPv6Address(self.pg1.remote_ip6))
++        self.assert_equal(exp.vrf_id, 10)
++        exporters = list(self.vapi.vpp.details_iter(self.vapi.ipfix_all_exporter_get))
++        exp = [
++            e
++            for e in exporters
++            if e.collector_address == IPv6Address(self.pg1.remote_ip6)
++        ][0]
++        self.assert_equal(exp.vrf_id, 10)
++
++        with self.vapi.assert_negative_api_retval():
++            self.vapi.set_ipfix_exporter(
++                collector_address=self.pg1.remote_ip4,
++                src_address=self.pg0.local_ip4,
++                vrf_id=10,
++                path_mtu=1400,
++                template_interval=20,
++            )
++        with self.vapi.assert_negative_api_retval():
++            self.vapi.set_ipfix_exporter(
++                collector_address=self.pg1.remote_ip6,
++                src_address=self.pg0.local_ip6,
++                vrf_id=11,
++                path_mtu=1400,
++                template_interval=20,
++            )
++
++        # A rejected create of a new exporter leaves none behind
++        def n_exporters():
++            return len(
++                list(self.vapi.vpp.details_iter(self.vapi.ipfix_all_exporter_get))
++            )
++
++        before = n_exporters()
++        for _ in range(3):
++            with self.vapi.assert_negative_api_retval():
++                self.vapi.ipfix_exporter_create_delete(
++                    collector_address=self.pg2.remote_ip6,
++                    src_address=self.pg0.local_ip6,
++                    vrf_id=11,
++                    path_mtu=1400,
++                    template_interval=20,
++                    is_create=True,
++                )
++        self.assertEqual(n_exporters(), before)
++
++        self.vapi.cli("set ipfix exporter collector 0.0.0.0")
++        reply = self.vapi.cli(
++            "set ipfix exporter collector %s src %s fib-id 10"
++            % (self.pg1.remote_ip6, self.pg0.local_ip6)
++        )
++        self.assertIn(self.pg1.remote_ip6, reply)
++        exp = self.vapi.ipfix_exporter_dump()[0]
++        self.assert_equal(exp.collector_address, IPv6Address(self.pg1.remote_ip6))
++        self.assert_equal(exp.src_address, IPv6Address(self.pg0.local_ip6))
++        self.assert_equal(exp.vrf_id, 10)
++
++        with self.assertRaises(CliFailedCommandError):
++            self.vapi.cli(
++                "set ipfix exporter collector %s src %s fib-id 11"
++                % (self.pg1.remote_ip6, self.pg0.local_ip6)
++            )
++        with self.assertRaises(CliFailedCommandError):
++            self.vapi.cli(
++                "set ipfix exporter collector %s src %s fib-id 10"
++                % (self.pg1.remote_ip4, self.pg0.local_ip4)
++            )
++
++        reply = self.vapi.cli("set ipfix exporter collector ::")
++        self.assertIn("disabled", reply)
++        exp = self.vapi.ipfix_exporter_dump()[0]
++        self.assert_equal(exp.vrf_id, 0xFFFFFFFF)
+
+From cbb9375a7ee7ff6aa6d8fb1ce3066f8a90015b63 Mon Sep 17 00:00:00 2001
+From: Ritika Chopra <r.chopra@vyos.io>
+Date: Wed, 9 Dec 2026 13:18:28 -0700
+Subject: [PATCH 3/7] T8406: keep flowprobe export packets within path-mtu
+
+flowprobe sent a buffer once the template size (not the next record)
+no longer fit under path-mtu. Records longer than their template, such
+as IPv4 or IPv6 with only L3 recorded, could then push a packet past
+path-mtu: by up to 4 bytes for IPv4 flows and 28 for IPv6 flows, with
+either collector family.
+
+Now the buffer is sent when the next record would not fit, using the
+larger of the template and record sizes, so packing is unchanged where
+records are shorter than their template. A record is also not added to
+a buffer that a lowered path-mtu leaves no room in.
+
+Note: IPFIX records cannot be split across packets. If the configured
+path-mtu is smaller than the encapsulation headers plus a single
+record, that single-record packet will still be sent and will exceed
+the path-mtu.
+---
+ src/plugins/flowprobe/node.c | 66 +++++++++++++++++++++++++++++++++---
+ 1 file changed, 61 insertions(+), 5 deletions(-)
+
+diff --git a/src/plugins/flowprobe/node.c b/src/plugins/flowprobe/node.c
+index c2083e213e6..8db8cd51cd5 100644
+--- a/src/plugins/flowprobe/node.c
++++ b/src/plugins/flowprobe/node.c
+@@ -159,6 +159,26 @@ flowprobe_get_variant (flowprobe_variant_t which,
+  */
+ #define NTP_TIMESTAMP 2208988800LU
+ 
++/* What each of the flowprobe_*_add () functions writes */
++#define FLOWPROBE_KEY_SIZE(f) STRUCT_SIZE_OF (flowprobe_key_t, f)
++#define FLOWPROBE_COMMON_LEN                                                  \
++  (FLOWPROBE_KEY_SIZE (rx_sw_if_index) +                                      \
++   FLOWPROBE_KEY_SIZE (tx_sw_if_index) + sizeof (u8) /* direction */ +        \
++   sizeof (u64) /* packetDeltaCount */ +                                      \
++   4 * sizeof (u32) /* flow start and end: seconds, fraction */)
++#define FLOWPROBE_L2_LEN                                                      \
++  (FLOWPROBE_KEY_SIZE (src_mac) + FLOWPROBE_KEY_SIZE (dst_mac) +              \
++   FLOWPROBE_KEY_SIZE (ethertype))
++#define FLOWPROBE_IP4_LEN                                                     \
++  (2 * sizeof (ip4_address_t) + FLOWPROBE_KEY_SIZE (protocol) +               \
++   sizeof (u64) /* octetDeltaCount */)
++#define FLOWPROBE_IP6_LEN                                                     \
++  (2 * sizeof (ip6_address_t) + FLOWPROBE_KEY_SIZE (protocol) +               \
++   sizeof (u64) /* octetDeltaCount */)
++#define FLOWPROBE_L4_LEN                                                      \
++  (FLOWPROBE_KEY_SIZE (src_port) + FLOWPROBE_KEY_SIZE (dst_port) +            \
++   sizeof (u16) /* tcpControlBits */)
++
+ static inline u32
+ flowprobe_common_add (vlib_buffer_t * to_b, flowprobe_entry_t * e, u16 offset)
+ {
+@@ -773,6 +793,16 @@ flowprobe_get_buffer (vlib_main_t * vm, flowprobe_variant_t which)
+   return b0;
+ }
+ 
++static_always_inline u16
++flowprobe_record_len (bool collect_l2, bool collect_ip4, bool collect_ip6,
++		      bool collect_l4)
++{
++  return FLOWPROBE_COMMON_LEN + (collect_l2 ? FLOWPROBE_L2_LEN : 0) +
++	 (collect_ip6 ? FLOWPROBE_IP6_LEN : 0) +
++	 (collect_ip4 ? FLOWPROBE_IP4_LEN : 0) +
++	 (collect_l4 ? FLOWPROBE_L4_LEN : 0);
++}
++
+ static void
+ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+ {
+@@ -784,7 +814,8 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+   bool collect_l4 = false;
+   flowprobe_variant_t which = e->key.which;
+   flowprobe_record_t flags = fm->context[which].flags;
+-  u16 offset;
++  u16 offset, start, record_len;
++  u16 header_size = flowprobe_get_headersize (exp);
+ 
+   /* Before reading the offset: this may drop a buffer of the other family */
+   b0 = flowprobe_get_buffer (vm, which);
+@@ -793,8 +824,8 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+     return;
+ 
+   offset = fm->context[which].next_record_offset_per_worker[my_cpu_number];
+-  if (offset < flowprobe_get_headersize (exp))
+-    offset = flowprobe_get_headersize (exp);
++  if (offset < header_size)
++    offset = header_size;
+ 
+   if (flags & FLOW_RECORD_L3)
+     {
+@@ -805,7 +836,26 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+     {
+       collect_l4 = (which != FLOW_VARIANT_L2);
+     }
++  record_len = flowprobe_record_len (flags & FLOW_RECORD_L2, collect_ip4,
++				     collect_ip6, collect_l4);
++
++  /*
++   * After an MTU reduction, a worker may still have records buffered under
++   * the old limit. Flush them before adding a record that would exceed the
++   * new limit. If a single record cannot fit in an empty buffer, it is still
++   * exported and may exceed the configured MTU.
++   */
++  if (PREDICT_FALSE (offset > header_size &&
++		     offset + record_len > exp->path_mtu))
++    {
++      flowprobe_export_send (vm, b0, which);
++      b0 = flowprobe_get_buffer (vm, which);
++      if (b0 == 0)
++	return;
++      offset = header_size;
++    }
+ 
++  start = offset;
+   offset += flowprobe_common_add (b0, e, offset);
+ 
+   if (flags & FLOW_RECORD_L2)
+@@ -816,6 +866,7 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+     offset += flowprobe_l3_ip4_add (b0, e, offset);
+   if (collect_l4)
+     offset += flowprobe_l4_add (b0, e, offset);
++  ASSERT (offset - start == record_len);
+ 
+   /* Reset per flow-export counters */
+   e->packetcount = 0;
+@@ -826,8 +877,13 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+   b0->current_length = offset;
+ 
+   fm->context[which].next_record_offset_per_worker[my_cpu_number] = offset;
+-  /* Time to flush the buffer? */
+-  if (offset + fm->template_size[flags] > exp->path_mtu)
++  /*
++   * Time to flush the buffer? Every record of this variant has the same
++   * length, so send now if the next one would not fit. Use the larger of
++   * the record length and template size to determine if it fits after the
++   * offset.
++   */
++  if (offset + clib_max (fm->template_size[flags], record_len) > exp->path_mtu)
+     flowprobe_export_send (vm, b0, which);
+ }
+ 
+
+From dc987250d6400471b92e4c941f40c3326f328b8b Mon Sep 17 00:00:00 2001
+From: Ritika Chopra <r.chopra@vyos.io>
+Date: Wed, 9 Dec 2026 13:27:05 -0700
+Subject: [PATCH 4/7] tests: T8406: validate flowprobe export packets stay
+ within path-mtu
+
+---
+ test/test_flowprobe.py | 133 +++++++++++++++++++++++++++++++++++------
+ 1 file changed, 114 insertions(+), 19 deletions(-)
+
+diff --git a/test/test_flowprobe.py b/test/test_flowprobe.py
+index aa2c77939cd..ff7f9bb9909 100644
+--- a/test/test_flowprobe.py
++++ b/test/test_flowprobe.py
+@@ -1658,8 +1658,10 @@ def setUpClass(cls):
+     def tearDownClass(cls):
+         super(CollectorIP6, cls).tearDownClass()
+ 
+-    def verify_ip6_export(self, p):
++    def verify_ip6_export(self, p, mtu=None):
+         """IPFIX message to the IPv6 collector with valid headers"""
++        if mtu is not None:
++            self.assertLessEqual(len(p[IPv6]), mtu)
+         self.assertEqual(p[IPv6].version, 6)
+         self.assertEqual(p[IPv6].tc, 0)
+         self.assertEqual(p[IPv6].fl, 0)
+@@ -1675,8 +1677,10 @@ def verify_ip6_export(self, p):
+         self.assertEqual(p[IPFIX].length, len(p[IPFIX]))
+         self.assertEqual(p[IPFIX].observationDomainID, 1)
+ 
+-    def verify_ip4_export(self, p):
++    def verify_ip4_export(self, p, mtu=None):
+         """IPFIX message to the IPv4 collector with valid headers"""
++        if mtu is not None:
++            self.assertLessEqual(len(p[IP]), mtu)
+         self.assertEqual(p[IP].version, 4)
+         self.assertEqual(p[IP].proto, 17)
+         self.assertEqual(p[IP].src, self.pg0.local_ip4)
+@@ -1905,30 +1909,40 @@ def test_collector_family_change(self):
+         finally:
+             ipfix.remove_vpp_config()
+ 
+-    def decode_sports(self, pkts, verify):
+-        """Verify IPFIX packets of one collector and return the exported sports"""
++    def decode_records(self, pkts, verify):
++        """Verify IPFIX packets of one collector and return the decoded records"""
+         decoder = IPFIXDecoder()
+         for p in pkts:
+             verify(p)
+             if p.haslayer(Template):
+                 decoder.add_template(p.getlayer(Template))
+-        sports = []
++        records = []
+         for p in pkts:
+             if p.haslayer(Data):
+-                for record in decoder.decode_data_set(p.getlayer(Set)):
+-                    sports.append(int(binascii.hexlify(record[7]), 16))
+-        return sports
++                records.extend(decoder.decode_data_set(p.getlayer(Set)))
++        return records
++
++    def decode_sports(self, pkts, verify):
++        """Verify IPFIX packets of one collector and return the exported sports"""
++        return [
++            int(binascii.hexlify(r[7]), 16) for r in self.decode_records(pkts, verify)
++        ]
+ 
+     def test_collector_family_switch(self):
+         """IPv4 to IPv6 to IPv4 collector switches with records in flight"""
+         err = (
+             "/err/flowprobe-output-l2/Export buffers dropped on collector family change"
+         )
+-        n_flows = 40
++        # Two records fit in a packet at this path-mtu for either collector,
++        # so an odd number of flows leaves exactly one buffered at a switch
++        n_flows = 41
+         bursts = {"v4 before": 10000, "v6": 20000, "v4 after": 30000}
++        mtu = 256
+ 
+         self.pg_enable_capture(self.pg_interfaces)
+-        ipfix = VppCFLOW(test=self, intf="pg8", datapath="ip4", layer="l2 l3 l4")
++        ipfix = VppCFLOW(
++            test=self, intf="pg8", datapath="ip4", layer="l2 l3 l4", mtu=mtu
++        )
+         ipfix.add_vpp_config()
+         try:
+             self.wait_for_templates(self.pg0, 1)
+@@ -1948,17 +1962,27 @@ def test_collector_family_switch(self):
+             self.send_packets(src_if=self.pg7, dst_if=self.pg8)
+             self.vapi.ipfix_flush()
+ 
+-            # The template is sent again to the IPv4 collector after the switch
+-            v4_pkts = self.wait_for_templates(self.pg0, 2)
++            def burst(name):
++                return set(range(bursts[name], bursts[name] + n_flows))
++
++            # The template is sent again to the IPv4 collector after the switch,
++            # and the flush delivers the last burst some time after its reply
++            deadline = time.time() + 5
++            while True:
++                v4_pkts = self.wait_for_templates(self.pg0, 2)
++                v4_sports = self.decode_sports(
++                    v4_pkts, lambda p: self.verify_ip4_export(p, mtu)
++                )
++                if burst("v4 after") <= set(v4_sports) or time.time() > deadline:
++                    break
++                self.sleep(0.2)
+             cap = self.collector._get_capture(1)
+             v6_pkts = [p for p in (cap.res if cap else []) if p.haslayer(IPFIX)]
+             self.assertFalse([p for p in v4_pkts if p.haslayer(IPv6)])
+ 
+-            v4_sports = self.decode_sports(v4_pkts, self.verify_ip4_export)
+-            v6_sports = self.decode_sports(v6_pkts, self.verify_ip6_export)
+-
+-            def burst(name):
+-                return set(range(bursts[name], bursts[name] + n_flows))
++            v6_sports = self.decode_sports(
++                v6_pkts, lambda p: self.verify_ip6_export(p, mtu)
++            )
+ 
+             # No record twice, and none to a collector that was not configured
+             self.assertEqual(len(v4_sports), len(set(v4_sports)))
+@@ -1967,18 +1991,89 @@ def burst(name):
+             self.assertTrue(set(v6_sports) <= burst("v6"))
+             self.assertTrue(burst("v4 after") <= set(v4_sports))
+ 
+-            # Records still buffered at a switch are dropped, and only those
++            # Each switch wakes the export process, which restarts its 5 s
++            # periodic flush, so the one record buffered at a switch is dropped
++            # unless a step took that long. No other record is lost.
+             lost = len(burst("v4 before") - set(v4_sports)) + len(
+                 burst("v6") - set(v6_sports)
+             )
+             n_dropped = self.statistics.get_err_counter(err) - dropped
++            self.assertGreater(n_dropped, 0)
+             self.assertLessEqual(n_dropped, 2)
+-            self.assertEqual(lost > 0, n_dropped > 0)
++            self.assertEqual(lost, n_dropped)
+             self.assertGreater(len(set(v4_sports) & burst("v4 before")), 0)
+             self.assertGreater(len(v6_sports), 0)
+         finally:
+             ipfix.remove_vpp_config()
+ 
++    def flows(self, datapath, ip_ver, first_sport, count):
++        """count one-packet UDP flows through the given datapath"""
++        src_if, dst_if = {
++            "l2": (self.pg1, self.pg2),
++            "ip4": (self.pg7, self.pg8),
++            "ip6": (self.pg5, self.pg6),
++        }[datapath]
++        ip = (
++            IP(src=src_if.remote_ip4, dst=dst_if.remote_ip4)
++            if ip_ver == "v4"
++            else IPv6(src=src_if.remote_ip6, dst=dst_if.remote_ip6)
++        )
++        self.pkts = [
++            Ether(dst=src_if.local_mac, src=src_if.remote_mac)
++            / ip
++            / UDP(sport=first_sport + i, dport=4321)
++            / Raw(b"\xa5" * 100)
++            for i in range(count)
++        ]
++        self.send_packets(src_if=src_if, dst_if=dst_if)
++
++    def check_path_mtu(self, family, datapath, layer, ip_ver, mtu, n_flows=30):
++        """All records arrive and no export packet exceeds path-mtu"""
++        intf = {"l2": "pg2", "ip4": "pg8", "ip6": "pg6"}[datapath]
++        if family == "v6":
++            cflow, collector = VppCFLOW6, self.collector
++            verify = self.verify_ip6_export
++        else:
++            cflow, collector = VppCFLOW, self.pg0
++            verify = self.verify_ip4_export
++        n_templates = 3 if datapath == "l2" else 1
++
++        self.pg_enable_capture(self.pg_interfaces)
++        ipfix = cflow(test=self, intf=intf, datapath=datapath, layer=layer, mtu=mtu)
++        ipfix.add_vpp_config()
++        try:
++            self.wait_for_templates(collector, n_templates)
++
++            self.flows(datapath, ip_ver, 60000, n_flows)
++            self.vapi.ipfix_flush()
++            self.sleep(1, "wait for the flush")
++            cap = collector._get_capture(1)
++            pkts = [p for p in (cap.res if cap else []) if p.haslayer(IPFIX)]
++
++            records = self.decode_records(pkts, lambda p: verify(p, mtu))
++            self.assertEqual(len(records), n_flows)
++            if "l4" in layer:
++                sports = sorted(int(binascii.hexlify(r[7]), 16) for r in records)
++                self.assertEqual(sports, list(range(60000, 60000 + n_flows)))
++        finally:
++            ipfix.remove_vpp_config()
++
++    def test_path_mtu(self):
++        """export packets stay within path-mtu for both collector families"""
++        # path-mtu values where the next record used to overrun it
++        for family, datapath, layer, ip_ver, mtu in (
++            ("v4", "ip4", "l3", "v4", 197),
++            ("v6", "ip4", "l3", "v4", 217),
++            ("v4", "ip6", "l3", "v6", 256),
++            ("v6", "ip6", "l3", "v6", 200),
++            ("v4", "l2", "l2 l3 l4", "v6", 220),
++            ("v6", "l2", "l2 l3 l4", "v6", 240),
++            ("v6", "ip6", "l2 l3 l4", "v6", 1450),
++            ("v6", "ip4", "l2 l3 l4", "v4", 512),
++        ):
++            with self.subTest(family=family, datapath=datapath, layer=layer, mtu=mtu):
++                self.check_path_mtu(family, datapath, layer, ip_ver, mtu)
++
+     def test_ip6_collector_disable(self):
+         """an IPv6 collector is disabled and enabled again"""
+         self.pg_enable_capture(self.pg_interfaces)
+
+From 11234e1168b45683a7444ba2a07d7479aad09465 Mon Sep 17 00:00:00 2001
+From: Ritika Chopra <r.chopra@vyos.io>
+Date: Sat, 12 Dec 2026 00:30:45 -0700
+Subject: [PATCH 5/7] T8406: flowprobe: do not report unexported counts for
+ another flow
+
+An export fails when no buffer can be allocated, leaving the flow's
+counts in its entry. A hash collision, the next packet in stateless
+mode, or a new flow given the pool slot of a deleted one then reuses
+that entry for a different flow, which reported the old flow's packets
+and octets as its own. The path-mtu flush added another way for an
+export to fail.
+
+Clear the counts when an entry is taken for a new flow. The lost record
+is already counted as a buffer allocation error.
+---
+ src/plugins/flowprobe/node.c | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/src/plugins/flowprobe/node.c b/src/plugins/flowprobe/node.c
+index 8db8cd51cd5..c6e144c0416 100644
+--- a/src/plugins/flowprobe/node.c
++++ b/src/plugins/flowprobe/node.c
+@@ -363,6 +363,14 @@ flowprobe_lookup (u32 my_cpu_number, flowprobe_key_t * k, u32 * poolindex,
+   return 0;
+ }
+ 
++static_always_inline void
++flowprobe_entry_reset_counters (flowprobe_entry_t *e)
++{
++  e->packetcount = 0;
++  e->octetcount = 0;
++  e->prot.tcp.flags = 0;
++}
++
+ flowprobe_entry_t *
+ flowprobe_create (u32 my_cpu_number, flowprobe_key_t * k, u32 * poolindex)
+ {
+@@ -378,6 +386,8 @@ flowprobe_create (u32 my_cpu_number, flowprobe_key_t * k, u32 * poolindex)
+   *poolindex = e - fm->pool_per_worker[my_cpu_number];
+   fm->hash_per_worker[my_cpu_number][h] = *poolindex;
+ 
++  /* pool_get does not clear a reused slot, which may hold unexported counts */
++  flowprobe_entry_reset_counters (e);
+   e->key = *k;
+ 
+   if (fm->passive_timer > 0)
+@@ -527,6 +537,8 @@ add_to_flow_record_state (vlib_main_t *vm, vlib_node_runtime_t *node,
+ 	  /* Flush data and clean up entry for reuse. */
+ 	  if (e->packetcount)
+ 	    flowprobe_export_entry (vm, e);
++	  /* Without a buffer the export fails: drop the old flow's counts */
++	  flowprobe_entry_reset_counters (e);
+ 	  e->key = k;
+ 	  e->flow_start = timestamp;
+ 	  vlib_node_increment_counter (vm, node->node_index,
+@@ -542,6 +554,8 @@ add_to_flow_record_state (vlib_main_t *vm, vlib_node_runtime_t *node,
+   else
+     {
+       e = &fm->stateless_entry[my_cpu_number];
++      /* Counts left here by a failed export belong to the previous packet */
++      flowprobe_entry_reset_counters (e);
+       e->key = k;
+     }
+ 
+@@ -869,10 +883,8 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+   ASSERT (offset - start == record_len);
+ 
+   /* Reset per flow-export counters */
+-  e->packetcount = 0;
+-  e->octetcount = 0;
++  flowprobe_entry_reset_counters (e);
+   e->last_exported = vlib_time_now (vm);
+-  e->prot.tcp.flags = 0;
+ 
+   b0->current_length = offset;
+ 
+
+From d8912e2cff0da31327c6cd3a9e8d9e6cd6a7daf6 Mon Sep 17 00:00:00 2001
+From: Ritika Chopra <r.chopra@vyos.io>
+Date: Sat, 12 Dec 2026 01:57:42 -0700
+Subject: [PATCH 6/7] T8406: flowprobe: drop records while the exporter is
+ disabled
+
+Without an active timer the walker does not run, so nothing stops
+record collection when the collector is unset. Records were still
+buffered, and the last partly filled buffer, which the IPFIX process
+does not flush while the exporter is disabled, was sent to the next
+collector configured.
+
+Drop each record built while the exporter is disabled, together with
+any buffer pending on that worker.
+---
+ src/plugins/flowprobe/node.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/src/plugins/flowprobe/node.c b/src/plugins/flowprobe/node.c
+index c6e144c0416..e65b8c327c0 100644
+--- a/src/plugins/flowprobe/node.c
++++ b/src/plugins/flowprobe/node.c
+@@ -831,6 +831,21 @@ flowprobe_export_entry (vlib_main_t * vm, flowprobe_entry_t * e)
+   u16 offset, start, record_len;
+   u16 header_size = flowprobe_get_headersize (exp);
+ 
++  /*
++   * The walker that stops record collection for a disabled exporter runs
++   * only with an active timer. Drop the record and anything buffered, which
++   * would otherwise wait for the next collector.
++   */
++  if (PREDICT_FALSE (ip_address_is_zero (&exp->ipfix_collector) ||
++		     ip_address_is_zero (&exp->src_address)))
++    {
++      b0 = fm->context[which].buffers_per_worker[my_cpu_number];
++      if (b0)
++	flowprobe_export_send (vm, b0, which);
++      flowprobe_entry_reset_counters (e);
++      return;
++    }
++
+   /* Before reading the offset: this may drop a buffer of the other family */
+   b0 = flowprobe_get_buffer (vm, which);
+   /* No available buffer, what to do... */
+
+From 726f125f883f78a76a751aa311f65b4cb7842c2e Mon Sep 17 00:00:00 2001
+From: Ritika Chopra <r.chopra@vyos.io>
+Date: Sat, 12 Dec 2026 01:57:42 -0700
+Subject: [PATCH 7/7] tests: T8406: validate flowprobe drops records while the
+ exporter is disabled
+
+The disable test keeps one capture from before the re-enable until the
+flush is delivered, and requires that only the flow seen after the
+re-enable reaches the collector.
+---
+ test/test_flowprobe.py | 23 +++++++++++------------
+ 1 file changed, 11 insertions(+), 12 deletions(-)
+
+diff --git a/test/test_flowprobe.py b/test/test_flowprobe.py
+index ff7f9bb9909..459a7903cf8 100644
+--- a/test/test_flowprobe.py
++++ b/test/test_flowprobe.py
+@@ -2109,23 +2109,22 @@ def disabled(how):
+                 )
+ 
+             def enabled():
++                # One capture from before the re-enable to after the flush, so
++                # a record of the burst sent while disabled cannot be missed
+                 self.pg_enable_capture([self.collector])
+                 VppCFLOW6.enable_exporter(ipfix)
+-                pkts = self.wait_for_templates(self.collector, 1)
+-                decoder = IPFIXDecoder()
+-                for p in pkts:
+-                    self.verify_ip6_export(p)
+-                    if p.haslayer(Template):
+-                        decoder.add_template(p.getlayer(Template))
+-                        template_id = p[Template].templateID
+-                self.pg_enable_capture([self.collector])
++                self.wait_for_templates(self.collector, 1)
+                 self.pkts = self.ip4_flows(50000, 1)
+                 self.send_packets(src_if=self.pg7, dst_if=self.pg8)
+                 self.vapi.ipfix_flush()
+-                cflow = self.wait_for_cflow_packet(self.collector, template_id, 5)
+-                self.verify_ip6_export(cflow)
+-                records = decoder.decode_data_set(cflow.getlayer(Set))
+-                self.assertIn(50000, [int(binascii.hexlify(r[7]), 16) for r in records])
++                deadline = time.time() + 5
++                while True:
++                    pkts = self.wait_for_templates(self.collector, 1)
++                    sports = self.decode_sports(pkts, self.verify_ip6_export)
++                    if 50000 in sports or time.time() > deadline:
++                        break
++                    self.sleep(0.2)
++                self.assertEqual(sports, [50000])
+ 
+             disabled("api")
+             enabled()
